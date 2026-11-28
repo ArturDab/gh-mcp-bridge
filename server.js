@@ -34,6 +34,14 @@ import {
   requireOpenPr,
 } from "./operations.js";
 import { applyEdits, decodeContentsFile, MAX_EDITS } from "./edit_file.js";
+import {
+  pickFailedRuns,
+  pickFailedJobs,
+  tailFailedSection,
+  explainActionsError,
+  DEFAULT_LOG_LINES,
+  MAX_LOG_LINES,
+} from "./job_logs.js";
 
 // Polyfill: @modelcontextprotocol/sdk oczekuje globalThis.crypto (Web Crypto),
 // ktore na starszych wersjach Node nie jest globalne bez flagi.
@@ -117,6 +125,39 @@ async function ghGraphql(query, variables) {
   return unwrapGraphqlResponse(data);
 }
 
+// Pobranie surowego logu zadania Actions. API odpowiada 302 na podpisany adres
+// pobrania - za przekierowaniem idziemy recznie i BEZ naglowka Authorization.
+async function ghJobLog(repo, jobId) {
+  const token = await getGithubToken();
+  const res = await fetch(`https://api.github.com/repos/${repo}/actions/jobs/${jobId}/logs`, {
+    redirect: "manual",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Accept: "application/vnd.github+json",
+      "X-GitHub-Api-Version": "2022-11-28",
+      "User-Agent": "gh-mcp-bridge",
+    },
+  });
+  if (res.status >= 300 && res.status < 400) {
+    const location = res.headers.get("location");
+    if (!location) throw new Error(`GitHub API ${res.status}: brak adresu logu`);
+    const logRes = await fetch(location);
+    if (!logRes.ok) throw new Error(`Pobranie logu: HTTP ${logRes.status}`);
+    return await logRes.text();
+  }
+  const text = await res.text();
+  if (!res.ok) {
+    let msg = `HTTP ${res.status}`;
+    try {
+      msg = JSON.parse(text).message || msg;
+    } catch {
+      // zostaje HTTP <kod>
+    }
+    throw new Error(`GitHub API ${res.status}: ${msg}`);
+  }
+  return text;
+}
+
 // Walidacja formatu 'owner/nazwa' dla nowych narzedzi (zanim trafi do sciezki URL).
 const repoSchema = z
   .string()
@@ -142,7 +183,7 @@ async function defaultBranchOf(repo) {
 // --- Definicja serwera MCP i narzedzi -----------------------------------
 
 function buildServer() {
-  const server = new McpServer({ name: "gh-mcp-bridge", version: "1.3.0" });
+  const server = new McpServer({ name: "gh-mcp-bridge", version: "1.4.0" });
 
   server.registerTool(
     "list_prs",
@@ -228,6 +269,80 @@ function buildServer() {
         overall: computeOverallStatus(checkRuns, commitStatus),
         checks: buildChecksList(checkRuns, commitStatus),
       });
+    }
+  );
+
+  server.registerTool(
+    "get_failed_job_log",
+    {
+      title: "Log nieudanej kontroli (GitHub Actions)",
+      description:
+        "Dla PR-a (pr_number) albo przebiegu (run_id) znajduje nieudane przebiegi GitHub Actions i zwraca ostatnie linie (domyslnie 200) kroku, ktory sie nie powiodl, plus nazwy nieudanych krokow i linie ##[error]. Przy PR bierze przebiegi z glowy PR-a (maks. 3 najnowsze nieudane). Wymaga uprawnienia GitHub App 'Actions: Read-only' - bez niego zwraca blad z instrukcja. Tylko odczyt.",
+      inputSchema: {
+        repo: repoSchema,
+        pr_number: z.number().int().positive().optional().describe("Numer PR-a (albo podaj run_id)"),
+        run_id: z.number().int().positive().optional().describe("Id przebiegu workflow (albo podaj pr_number)"),
+        lines: z
+          .number()
+          .int()
+          .min(1)
+          .max(MAX_LOG_LINES)
+          .default(DEFAULT_LOG_LINES)
+          .describe("Ile ostatnich linii kroku zwrocic"),
+      },
+    },
+    async ({ repo, pr_number, run_id, lines }) => {
+      if (!pr_number && !run_id) {
+        throw new Error("Podaj pr_number albo run_id.");
+      }
+      try {
+        let runs;
+        let headSha = null;
+        if (run_id) {
+          runs = [await gh(`/repos/${repo}/actions/runs/${run_id}`)];
+        } else {
+          const pr = await gh(`/repos/${repo}/pulls/${pr_number}`);
+          headSha = pr.head?.sha;
+          if (!headSha) throw new Error(`Nie udalo sie odczytac sha glowy PR-a #${pr_number}.`);
+          const list = await gh(
+            `/repos/${repo}/actions/runs?head_sha=${encodeURIComponent(headSha)}&per_page=50`
+          );
+          runs = pickFailedRuns(list);
+        }
+        const results = [];
+        for (const run of runs) {
+          const jobsRes = await gh(`/repos/${repo}/actions/runs/${run.id}/jobs?per_page=100`);
+          const failedJobs = pickFailedJobs(jobsRes);
+          const jobs = [];
+          for (const job of failedJobs) {
+            const text = await ghJobLog(repo, job.job_id);
+            jobs.push({ ...job, ...tailFailedSection(text, lines) });
+          }
+          results.push({
+            run_id: run.id,
+            workflow: run.name,
+            status: run.status,
+            conclusion: run.conclusion,
+            html_url: run.html_url,
+            failed_jobs: jobs,
+            note:
+              jobs.length === 0
+                ? "Brak nieudanych zadan w tym przebiegu (np. startup_failure albo przebieg nie byl nieudany)."
+                : undefined,
+          });
+        }
+        return asToolResult({
+          head_sha: headSha,
+          failed_runs: results.length,
+          runs: results,
+          note:
+            results.length === 0
+              ? "Nie znaleziono nieudanych przebiegow GitHub Actions dla tego PR-a (kontrola moze pochodzic spoza Actions albo jeszcze trwa)."
+              : undefined,
+        });
+      } catch (err) {
+        throw new Error(explainActionsError(err));
+      }
     }
   );
 
